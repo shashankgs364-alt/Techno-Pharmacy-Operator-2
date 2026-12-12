@@ -1,0 +1,6 @@
+{
+  "name": "Techno Pharmacy Rider",
+  "description": "Mobile-first pharmacy delivery app for Techno Pharmacy riders to accept packed orders, navigate to customers, collect COD payments, and track daily deliveries.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

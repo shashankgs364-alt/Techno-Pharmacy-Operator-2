@@ -1,0 +1,234 @@
+{
+  "entities": {
+    "Rider": {
+      "title": "Rider",
+      "description": "Approved delivery rider profile authorized to accept and fulfill Techno Pharmacy orders.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase verified email address of the rider.",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "description": "Full display name of the rider.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "phone": {
+          "type": "string",
+          "description": "Contact phone number of the rider.",
+          "minLength": 5,
+          "maxLength": 30
+        },
+        "vehicleNumber": {
+          "type": "string",
+          "description": "Vehicle registration number (e.g. KA-01-AB-1234).",
+          "minLength": 2,
+          "maxLength": 30
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the rider is currently approved and active."
+        },
+        "online": {
+          "type": "boolean",
+          "description": "Whether the rider is currently online for deliveries."
+        },
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID bound to the rider account.",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when rider was added."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when rider profile was last updated."
+        }
+      },
+      "required": ["email", "name", "phone", "vehicleNumber", "active", "online", "createdAt", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Existing Techno Pharmacy customer order document shared across customer, operator, and rider apps.",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "description": "Display order identifier.",
+          "maxLength": 128
+        },
+        "userId": {
+          "type": "string",
+          "description": "Customer Firebase Auth UID.",
+          "maxLength": 128
+        },
+        "customerId": {
+          "type": "string",
+          "description": "Alternative customer UID field.",
+          "maxLength": 128
+        },
+        "customerName": {
+          "type": "string",
+          "description": "Customer full name.",
+          "maxLength": 120
+        },
+        "customerPhone": {
+          "type": "string",
+          "description": "Customer phone number.",
+          "maxLength": 30
+        },
+        "address": {
+          "type": "string",
+          "description": "Customer delivery address.",
+          "maxLength": 500
+        },
+        "area": {
+          "type": "string",
+          "description": "Delivery locality or area.",
+          "maxLength": 120
+        },
+        "notes": {
+          "type": "string",
+          "description": "Delivery instructions or customer notes.",
+          "maxLength": 500
+        },
+        "total": {
+          "type": "number",
+          "description": "Order total in INR."
+        },
+        "paymentMethod": {
+          "type": "string",
+          "description": "Payment method such as COD, UPI, or Card.",
+          "maxLength": 50
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Pending", "Confirmed", "Packing", "Packed", "Out for Delivery", "Delivered", "Cancelled"],
+          "description": "Order fulfillment status."
+        },
+        "riderId": {
+          "type": "string",
+          "description": "Assigned rider Firebase Auth UID.",
+          "maxLength": 128
+        },
+        "riderName": {
+          "type": "string",
+          "description": "Assigned rider name.",
+          "maxLength": 100
+        },
+        "riderPhone": {
+          "type": "string",
+          "description": "Assigned rider phone number.",
+          "maxLength": 30
+        },
+        "deliveredAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when order was delivered."
+        },
+        "cashCollected": {
+          "type": "number",
+          "description": "Cash amount collected in INR for COD deliveries."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Order creation timestamp."
+        }
+      },
+      "required": ["status"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Pharmacy product catalog item managed by operators.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "price": {
+          "type": "number"
+        },
+        "stock": {
+          "type": "number"
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 100
+        }
+      },
+      "required": ["name", "price"]
+    },
+    "Prescription": {
+      "title": "Prescription",
+      "description": "Customer medical prescription private to the customer and operators.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 50
+        }
+      },
+      "required": ["userId"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User account document storing customer or operator profile.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 128
+        },
+        "role": {
+          "type": "string",
+          "enum": ["customer", "operator", "admin", "owner", "rider"]
+        }
+      }
+    }
+  },
+  "firestore": {
+    "/riders/{riderId}": {
+      "schema": { "$ref": "#/entities/Rider" },
+      "description": "Approved riders managed by the store owner. Document ID is lowercase rider email."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Shared pharmacy orders read and updated across customer, operator, and rider apps."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Pharmacy product catalog readable by customers and editable only by operators."
+    },
+    "/prescriptions/{prescriptionId}": {
+      "schema": { "$ref": "#/entities/Prescription" },
+      "description": "Private customer prescriptions readable only by the owning customer and operators."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles and subcollections isolated per user."
+    },
+    "/users/{userId}/prescriptions/{prescriptionId}": {
+      "schema": { "$ref": "#/entities/Prescription" },
+      "description": "Customer-scoped prescription subcollection inaccessible to riders."
+    }
+  }
+}

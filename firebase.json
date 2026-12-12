@@ -1,0 +1,6 @@
+{
+  "firestore": {
+    "database": "ai-studio-b6f4ca32-efe9-4593-b5ae-b21d7274a5ec",
+    "rules": "firestore.rules"
+  }
+}

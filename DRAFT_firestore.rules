@@ -1,0 +1,365 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Helpers
+    // -------------------------------------------------------------------------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidRiderId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 128 && id.matches('^[a-zA-Z0-9._%+@-]+$');
+    }
+
+    function userEmailLower() {
+      return isSignedIn() && 'email' in request.auth.token && request.auth.token.email is string
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function isOwner() {
+      return isVerifiedUser() && userEmailLower() == 'shashankgs364@gmail.com';
+    }
+
+    function isOperator() {
+      return isOwner() || (
+        isSignedIn() && (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+          exists(/databases/$(database)/documents/operators/$(request.auth.uid)) ||
+          (request.auth.token.email != null && isVerifiedUser() &&
+            exists(/databases/$(database)/documents/operators/$(userEmailLower()))) ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+            'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['operator', 'admin', 'owner'])
+        )
+      );
+    }
+
+    function isApprovedRider() {
+      return isVerifiedUser() && request.auth.token.email != null && (
+        (exists(/databases/$(database)/documents/riders/$(userEmailLower())) &&
+          'active' in get(/databases/$(database)/documents/riders/$(userEmailLower())).data &&
+          get(/databases/$(database)/documents/riders/$(userEmailLower())).data.active == true) ||
+        (exists(/databases/$(database)/documents/riders/$(request.auth.uid)) &&
+          'active' in get(/databases/$(database)/documents/riders/$(request.auth.uid)).data &&
+          get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.active == true &&
+          'email' in get(/databases/$(database)/documents/riders/$(request.auth.uid)).data &&
+          get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.email is string &&
+          get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.email.lower() == userEmailLower())
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints
+    // -------------------------------------------------------------------------
+
+    function isValidRider(data) {
+      return data.keys().hasAll(['email', 'name', 'phone', 'vehicleNumber', 'active', 'online', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['email', 'name', 'phone', 'vehicleNumber', 'active', 'online', 'uid', 'createdAt', 'updatedAt']) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.phone is string && data.phone.size() >= 5 && data.phone.size() <= 30 &&
+        data.vehicleNumber is string && data.vehicleNumber.size() >= 2 && data.vehicleNumber.size() <= 30 &&
+        data.active is bool &&
+        data.online is bool &&
+        (!('uid' in data) || data.uid == null || (data.uid is string && data.uid.size() <= 128)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRiderOrderFields(data) {
+      return data.status is string && data.status in ['Packed', 'Out for Delivery', 'Delivered'] &&
+        (!('riderId' in data) || data.riderId == null || (data.riderId is string && data.riderId.size() <= 128)) &&
+        (!('riderName' in data) || data.riderName == null || (data.riderName is string && data.riderName.size() <= 100)) &&
+        (!('riderPhone' in data) || data.riderPhone == null || (data.riderPhone is string && data.riderPhone.size() <= 30)) &&
+        (!('deliveredAt' in data) || data.deliveredAt == null || data.deliveredAt is timestamp) &&
+        (!('cashCollected' in data) || data.cashCollected == null ||
+          (data.cashCollected is number && data.cashCollected >= 0 && data.cashCollected <= 1000000) ||
+          data.cashCollected is bool);
+    }
+
+    function isRiderIdMatch(val) {
+      return val is string && val.size() > 0 && (
+        val == request.auth.uid ||
+        (userEmailLower() != '' && val.lower() == userEmailLower())
+      );
+    }
+
+    function isRiderAcceptOrder() {
+      return existing().status == 'Packed' &&
+        (!('riderId' in existing()) || existing().riderId == null || existing().riderId == '') &&
+        incoming().status == 'Packed' &&
+        isRiderIdMatch(incoming().riderId) &&
+        incoming().riderName is string && incoming().riderName.size() >= 1 && incoming().riderName.size() <= 100 &&
+        incoming().riderPhone is string && incoming().riderPhone.size() <= 30 &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['riderId', 'riderName', 'riderPhone']);
+    }
+
+    function isRiderStartDelivery() {
+      return ('riderId' in existing()) && isRiderIdMatch(existing().riderId) &&
+        existing().status == 'Packed' &&
+        incoming().status == 'Out for Delivery' &&
+        incoming().riderId == existing().riderId &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+    }
+
+    function isRiderCompleteDelivery() {
+      return ('riderId' in existing()) && isRiderIdMatch(existing().riderId) &&
+        existing().status == 'Out for Delivery' &&
+        incoming().status == 'Delivered' &&
+        incoming().riderId == existing().riderId &&
+        incoming().deliveredAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'cashCollected']);
+    }
+
+    function isOrderCustomer(data) {
+      return isSignedIn() && (
+        ('userId' in data && data.userId == request.auth.uid) ||
+        ('customerId' in data && data.customerId == request.auth.uid) ||
+        ('uid' in data && data.uid == request.auth.uid) ||
+        ('customerEmail' in data && data.customerEmail is string && isVerifiedUser() && data.customerEmail.lower() == userEmailLower())
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Riders collection
+    match /riders/{riderId} {
+      allow get: if isValidRiderId(riderId) && (
+        (isVerifiedUser() && (
+          riderId == userEmailLower() ||
+          (resource != null && 'email' in existing() && existing().email is string && existing().email.lower() == userEmailLower())
+        )) ||
+        isOperator()
+      );
+
+      allow list: if (
+        isVerifiedUser() &&
+        existing().email == request.auth.token.email
+      ) || isOperator();
+
+      allow create: if isValidRiderId(riderId) &&
+        isOperator() &&
+        isValidRider(incoming()) &&
+        incoming().email == incoming().email.lower() &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidRiderId(riderId) &&
+        isValidRider(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().email == existing().email &&
+        incoming().updatedAt == request.time && (
+          isOperator() || (
+            isVerifiedUser() &&
+            existing().active == true &&
+            (riderId == userEmailLower() || (existing().email is string && existing().email.lower() == userEmailLower())) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['online', 'updatedAt', 'uid']) &&
+            (!('uid' in incoming()) || incoming().uid == request.auth.uid)
+          )
+        );
+
+      allow delete: if isValidRiderId(riderId) && isOperator();
+    }
+
+    // Orders collection (shared with Customer & Operator apps)
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && (
+        isOperator() ||
+        isOrderCustomer(existing()) ||
+        (isApprovedRider() && (
+          ('status' in existing() && existing().status == 'Packed') ||
+          ('riderId' in existing() && isRiderIdMatch(existing().riderId))
+        ))
+      );
+
+      allow list: if isOperator() ||
+        isOrderCustomer(existing()) ||
+        (isApprovedRider() && (
+          existing().status == 'Packed' ||
+          existing().riderId == request.auth.uid ||
+          existing().riderId == userEmailLower() ||
+          existing().riderId == request.auth.token.email
+        ));
+
+      allow create: if isValidId(orderId) && (
+        isOperator() ||
+        (isOrderCustomer(incoming()) &&
+          !('riderId' in incoming()) &&
+          (!('status' in incoming()) || incoming().status in ['Pending', 'Placed', 'Confirmed']))
+      );
+
+      allow update: if isValidId(orderId) && (
+        isOperator() ||
+        (isApprovedRider() && isValidRiderOrderFields(incoming()) && (
+          isRiderAcceptOrder() ||
+          isRiderStartDelivery() ||
+          isRiderCompleteDelivery()
+        )) ||
+        (isOrderCustomer(existing()) &&
+          'status' in existing() &&
+          existing().status in ['Pending', 'Placed', 'Confirmed'] &&
+          incoming().status == 'Cancelled' &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt', 'cancelledAt']))
+      );
+
+      allow delete: if isValidId(orderId) && isOperator();
+    }
+
+    // Products & Storefront Catalog (customers read, operators write; riders cannot edit)
+    match /products/{productId} {
+      allow get: if isValidId(productId);
+      allow list: if true;
+      allow create, update, delete: if isValidId(productId) && isOperator();
+    }
+
+    match /medicines/{medicineId} {
+      allow get: if isValidId(medicineId);
+      allow list: if true;
+      allow create, update, delete: if isValidId(medicineId) && isOperator();
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow create, update, delete: if isValidId(categoryId) && isOperator();
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if true;
+      allow create, update, delete: if isValidId(settingId) && isOperator();
+    }
+
+    match /store/{docId} {
+      allow get: if isValidId(docId);
+      allow list: if true;
+      allow create, update, delete: if isValidId(docId) && isOperator();
+    }
+
+    // Prescriptions (strictly private to customer and operators; riders denied)
+    match /prescriptions/{prescriptionId} {
+      allow get: if isValidId(prescriptionId) && (
+        isOperator() ||
+        isOrderCustomer(existing())
+      );
+      allow list: if isOperator() || isOrderCustomer(existing());
+      allow create: if isValidId(prescriptionId) && (
+        isOperator() ||
+        isOrderCustomer(incoming())
+      );
+      allow update: if isValidId(prescriptionId) && (
+        isOperator() ||
+        isOrderCustomer(existing())
+      );
+      allow delete: if isValidId(prescriptionId) && (
+        isOperator() ||
+        isOrderCustomer(existing())
+      );
+    }
+
+    // Users & user subcollections (including user prescriptions, carts, addresses)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOperator() || (isSignedIn() && request.auth.uid == userId));
+      allow list: if isOperator() || (isSignedIn() && request.auth.uid == userId);
+      allow create: if isValidId(userId) && (
+        isOperator() ||
+        (isSignedIn() && request.auth.uid == userId && (!('role' in incoming()) || incoming().role == 'customer'))
+      );
+      allow update: if isValidId(userId) && (
+        isOperator() ||
+        (isSignedIn() && request.auth.uid == userId &&
+          (!('role' in incoming()) || ('role' in existing() && incoming().role == existing().role)))
+      );
+      allow delete: if isValidId(userId) && isOperator();
+
+      match /prescriptions/{prescriptionId} {
+        allow read, write: if isValidId(userId) && isValidId(prescriptionId) && (
+          isOperator() || (isSignedIn() && request.auth.uid == userId)
+        );
+      }
+
+      match /cart/{itemId} {
+        allow read, write: if isValidId(userId) && isValidId(itemId) && (
+          isOperator() || (isSignedIn() && request.auth.uid == userId)
+        );
+      }
+
+      match /addresses/{addressId} {
+        allow read, write: if isValidId(userId) && isValidId(addressId) && (
+          isOperator() || (isSignedIn() && request.auth.uid == userId)
+        );
+      }
+
+      match /orders/{orderId} {
+        allow read, write: if isValidId(userId) && isValidId(orderId) && (
+          isOperator() || (isSignedIn() && request.auth.uid == userId)
+        );
+      }
+    }
+
+    // Top-level carts / addresses scoped to user
+    match /carts/{cartId} {
+      allow read, write: if isValidId(cartId) && (
+        isOperator() ||
+        (isSignedIn() && (cartId == request.auth.uid || (resource != null && 'userId' in existing() && existing().userId == request.auth.uid)))
+      );
+    }
+
+    match /addresses/{addressId} {
+      allow get: if isValidId(addressId) && (isOperator() || isOrderCustomer(existing()));
+      allow list: if isOperator() || isOrderCustomer(existing());
+      allow create: if isValidId(addressId) && (isOperator() || isOrderCustomer(incoming()));
+      allow update, delete: if isValidId(addressId) && (isOperator() || isOrderCustomer(existing()));
+    }
+
+    match /operators/{opId} {
+      allow get: if isValidRiderId(opId) && (
+        (isSignedIn() && (opId == request.auth.uid || (isVerifiedUser() && opId == userEmailLower()))) ||
+        isOperator()
+      );
+      allow list: if isOperator();
+      allow write: if isOwner();
+    }
+
+    match /admins/{adminId} {
+      allow get: if isValidRiderId(adminId) && (
+        (isSignedIn() && adminId == request.auth.uid) ||
+        isOperator()
+      );
+      allow list: if isOperator();
+      allow write: if isOwner();
+    }
+  }
+}
