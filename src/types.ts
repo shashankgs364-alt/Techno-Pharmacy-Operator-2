@@ -17,6 +17,15 @@ export interface RiderProfile {
   updatedAt?: Timestamp | Date | unknown;
 }
 
+export function isRiderRecordActive(data: Record<string, unknown>): boolean {
+  const val = data.active;
+  if (typeof val === 'boolean') return val === true;
+  if (typeof val === 'string') return val.trim().toLowerCase() === 'active';
+  const statusVal = data.status;
+  if (typeof statusVal === 'string') return statusVal.trim().toLowerCase() === 'active';
+  return false;
+}
+
 export interface OrderItemRaw {
   name?: string;
   productName?: string;
@@ -90,6 +99,16 @@ export interface OrderRecord {
   riderPhone?: string | null;
   deliveredAt?: Timestamp | Date | number | string | null;
   cashCollected?: number | boolean | null;
+  deliveryOtp?: string | number | null;
+  otp?: string | number | null;
+  deliveryOTP?: string | number | null;
+  orderOtp?: string | number | null;
+  verificationOtp?: string | number | null;
+  verificationCode?: string | number | null;
+  deliveryCode?: string | number | null;
+  pin?: string | number | null;
+  otpVerified?: boolean | null;
+  otpVerifiedAt?: Timestamp | Date | number | string | null;
   createdAt?: Timestamp | Date | number | string | null;
   updatedAt?: Timestamp | Date | number | string | null;
   customer?: {
@@ -97,7 +116,75 @@ export interface OrderRecord {
     phone?: string;
     address?: string | OrderAddressObject;
   };
+  delivery?: {
+    otp?: string | number | null;
+    deliveryOtp?: string | number | null;
+    code?: string | number | null;
+    [key: string]: unknown;
+  };
+  verification?: {
+    otp?: string | number | null;
+    code?: string | number | null;
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
+}
+
+export interface OrderOtpInfo {
+  value: string;
+  fieldName: string | null;
+}
+
+const OTP_CANDIDATE_FIELDS = [
+  'deliveryOtp',
+  'otp',
+  'deliveryOTP',
+  'orderOtp',
+  'verificationOtp',
+  'verificationCode',
+  'deliveryCode',
+  'pin',
+] as const;
+
+function normalizeOtpValue(raw: unknown): string {
+  if (typeof raw === 'string') return raw.trim();
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(Math.trunc(raw));
+  return '';
+}
+
+export function extractOtpFromData(data: Record<string, unknown> | null | undefined): OrderOtpInfo {
+  if (!data) return { value: '', fieldName: null };
+
+  for (const field of OTP_CANDIDATE_FIELDS) {
+    const normalized = normalizeOtpValue(data[field]);
+    if (normalized) {
+      return { value: normalized, fieldName: field };
+    }
+  }
+
+  const nestedSources: Array<{ parent: string; keys: string[] }> = [
+    { parent: 'delivery', keys: ['deliveryOtp', 'otp', 'code'] },
+    { parent: 'verification', keys: ['otp', 'code'] },
+  ];
+
+  for (const source of nestedSources) {
+    const nested = data[source.parent];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const nestedRecord = nested as Record<string, unknown>;
+      for (const key of source.keys) {
+        const normalized = normalizeOtpValue(nestedRecord[key]);
+        if (normalized) {
+          return { value: normalized, fieldName: `${source.parent}.${key}` };
+        }
+      }
+    }
+  }
+
+  return { value: '', fieldName: null };
+}
+
+export function getOrderOtpInfo(order: OrderRecord): OrderOtpInfo {
+  return extractOtpFromData(order as Record<string, unknown>);
 }
 
 export function getOrderDisplayId(order: OrderRecord): string {

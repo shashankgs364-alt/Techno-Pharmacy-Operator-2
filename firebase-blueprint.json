@@ -138,6 +138,25 @@
           "type": "number",
           "description": "Cash amount collected in INR for COD deliveries."
         },
+        "deliveryOtp": {
+          "type": "string",
+          "description": "Delivery verification OTP read from the order or generated as a fallback if missing.",
+          "maxLength": 12
+        },
+        "otp": {
+          "type": "string",
+          "description": "Alternative delivery OTP field written by the customer/operator app.",
+          "maxLength": 12
+        },
+        "otpVerified": {
+          "type": "boolean",
+          "description": "Whether the rider verified the delivery OTP before completing delivery."
+        },
+        "otpVerifiedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the delivery OTP was verified."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

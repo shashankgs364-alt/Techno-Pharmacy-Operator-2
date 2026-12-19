@@ -60,18 +60,40 @@ service cloud.firestore {
       );
     }
 
+    function isRiderActiveData(data) {
+      return ('active' in data && (
+        data.active == true ||
+        (data.active is string && data.active.lower() == 'active')
+      )) || (
+        !('active' in data) &&
+        'status' in data &&
+        data.status is string &&
+        data.status.lower() == 'active'
+      );
+    }
+
     function isApprovedRider() {
-      return isVerifiedUser() && 'email' in request.auth.token && request.auth.token.email != null && (
+      return isSignedIn() && 'email' in request.auth.token && request.auth.token.email != null && (
         (exists(/databases/$(database)/documents/riders/$(userEmailLower())) &&
-          'active' in get(/databases/$(database)/documents/riders/$(userEmailLower())).data &&
-          get(/databases/$(database)/documents/riders/$(userEmailLower())).data.active == true) ||
+          isRiderActiveData(get(/databases/$(database)/documents/riders/$(userEmailLower())).data)) ||
         (exists(/databases/$(database)/documents/riders/$(request.auth.uid)) &&
-          'active' in get(/databases/$(database)/documents/riders/$(request.auth.uid)).data &&
-          get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.active == true &&
+          isRiderActiveData(get(/databases/$(database)/documents/riders/$(request.auth.uid)).data) &&
           'email' in get(/databases/$(database)/documents/riders/$(request.auth.uid)).data &&
           get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.email is string &&
           get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.email.lower() == userEmailLower())
       );
+    }
+
+    function isRiderDocOwner(riderDocId) {
+      return isSignedIn() &&
+        riderDocId is string &&
+        riderDocId.size() >= 1 &&
+        riderDocId.size() <= 128 &&
+        exists(/databases/$(database)/documents/riders/$(riderDocId)) &&
+        'email' in get(/databases/$(database)/documents/riders/$(riderDocId)).data &&
+        get(/databases/$(database)/documents/riders/$(riderDocId)).data.email is string &&
+        userEmailLower() != '' &&
+        get(/databases/$(database)/documents/riders/$(riderDocId)).data.email.lower() == userEmailLower();
     }
 
     // -------------------------------------------------------------------------
@@ -85,11 +107,17 @@ service cloud.firestore {
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
         data.phone is string && data.phone.size() >= 5 && data.phone.size() <= 30 &&
         data.vehicleNumber is string && data.vehicleNumber.size() >= 2 && data.vehicleNumber.size() <= 30 &&
-        data.active is bool &&
+        (data.active is bool || (data.active is string && data.active.size() <= 20)) &&
         data.online is bool &&
         (!('uid' in data) || data.uid == null || (data.uid is string && data.uid.size() <= 128)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    function isValidOtpField(val) {
+      return val == null ||
+        (val is string && val.size() <= 12) ||
+        (val is number && val >= 0 && val <= 9999999999);
     }
 
     function isValidRiderOrderFields(data) {
@@ -100,13 +128,34 @@ service cloud.firestore {
         (!('deliveredAt' in data) || data.deliveredAt == null || data.deliveredAt is timestamp) &&
         (!('cashCollected' in data) || data.cashCollected == null ||
           (data.cashCollected is number && data.cashCollected >= 0 && data.cashCollected <= 1000000) ||
-          data.cashCollected is bool);
+          data.cashCollected is bool) &&
+        (!('deliveryOtp' in data) || isValidOtpField(data.deliveryOtp)) &&
+        (!('otp' in data) || isValidOtpField(data.otp)) &&
+        (!('otpVerified' in data) || data.otpVerified == null || data.otpVerified is bool) &&
+        (!('otpVerifiedAt' in data) || data.otpVerifiedAt == null || data.otpVerifiedAt is timestamp);
+    }
+
+    function hasNoExistingOtp(data) {
+      return (!('deliveryOtp' in data) || data.deliveryOtp == null || data.deliveryOtp == '') &&
+        (!('otp' in data) || data.otp == null || data.otp == '') &&
+        (!('deliveryOTP' in data) || data.deliveryOTP == null || data.deliveryOTP == '') &&
+        (!('orderOtp' in data) || data.orderOtp == null || data.orderOtp == '') &&
+        (!('verificationOtp' in data) || data.verificationOtp == null || data.verificationOtp == '') &&
+        (!('verificationCode' in data) || data.verificationCode == null || data.verificationCode == '');
     }
 
     function isRiderIdMatch(val) {
-      return val is string && val.size() > 0 && (
+      return isSignedIn() && val is string && val.size() > 0 && (
         val == request.auth.uid ||
-        (userEmailLower() != '' && val.lower() == userEmailLower())
+        (userEmailLower() != '' && val.lower() == userEmailLower()) ||
+        isRiderDocOwner(val)
+      );
+    }
+
+    function isOrderAssignedToRider(data) {
+      return isSignedIn() && (
+        ('riderId' in data && isRiderIdMatch(data.riderId)) ||
+        ('riderEmail' in data && isRiderIdMatch(data.riderEmail))
       );
     }
 
@@ -120,21 +169,50 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly(['riderId', 'riderName', 'riderPhone']);
     }
 
+    function isRiderSetFallbackOtp() {
+      return isOrderAssignedToRider(existing()) &&
+        existing().status in ['Packed', 'Out for Delivery'] &&
+        incoming().status == existing().status &&
+        hasNoExistingOtp(existing()) &&
+        ('deliveryOtp' in incoming()) &&
+        incoming().deliveryOtp is string &&
+        incoming().deliveryOtp.size() >= 4 &&
+        incoming().deliveryOtp.size() <= 12 &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['deliveryOtp']);
+    }
+
     function isRiderStartDelivery() {
-      return ('riderId' in existing()) && isRiderIdMatch(existing().riderId) &&
+      return isOrderAssignedToRider(existing()) &&
         existing().status == 'Packed' &&
         incoming().status == 'Out for Delivery' &&
-        incoming().riderId == existing().riderId &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+        (!('riderId' in existing()) || incoming().riderId == existing().riderId) &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status']) ||
+          (hasNoExistingOtp(existing()) &&
+            ('deliveryOtp' in incoming()) &&
+            incoming().deliveryOtp is string &&
+            incoming().deliveryOtp.size() >= 4 &&
+            incoming().deliveryOtp.size() <= 12 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveryOtp']))
+        );
     }
 
     function isRiderCompleteDelivery() {
-      return ('riderId' in existing()) && isRiderIdMatch(existing().riderId) &&
+      return isOrderAssignedToRider(existing()) &&
         existing().status == 'Out for Delivery' &&
         incoming().status == 'Delivered' &&
-        incoming().riderId == existing().riderId &&
+        (!('riderId' in existing()) || incoming().riderId == existing().riderId) &&
         incoming().deliveredAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'cashCollected']);
+        (!('otpVerifiedAt' in incoming()) || incoming().otpVerifiedAt == null || incoming().otpVerifiedAt == request.time) &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'cashCollected', 'otpVerified', 'otpVerifiedAt']) ||
+          (hasNoExistingOtp(existing()) &&
+            ('deliveryOtp' in incoming()) &&
+            incoming().deliveryOtp is string &&
+            incoming().deliveryOtp.size() >= 4 &&
+            incoming().deliveryOtp.size() <= 12 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'cashCollected', 'otpVerified', 'otpVerifiedAt', 'deliveryOtp']))
+        );
     }
 
     function isOrderCustomer(data) {
@@ -156,25 +234,8 @@ service cloud.firestore {
 
     // Riders collection
     match /riders/{riderId} {
-      allow get: if isValidRiderId(riderId) && (
-        (isVerifiedUser() && (
-          riderId == userEmailLower() ||
-          (resource != null && 'email' in existing() && existing().email is string && existing().email.lower() == userEmailLower())
-        )) ||
-        isOperator()
-      );
-
-      allow list: if (
-        isVerifiedUser() &&
-        'email' in request.auth.token &&
-        request.auth.token.email != null &&
-        existing().email == request.auth.token.email
-      ) || (
-        isSignedIn() &&
-        'phone_number' in request.auth.token &&
-        request.auth.token.phone_number != null &&
-        existing().phone == request.auth.token.phone_number
-      ) || isOperator();
+      allow get: if isValidRiderId(riderId) && isSignedIn();
+      allow list: if isSignedIn();
 
       allow create: if isValidRiderId(riderId) &&
         isOperator() &&
@@ -183,19 +244,23 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isValidRiderId(riderId) &&
-        isValidRider(incoming()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().email == existing().email &&
-        incoming().updatedAt == request.time && (
-          isOperator() || (
-            isVerifiedUser() &&
-            existing().active == true &&
-            (riderId == userEmailLower() || (existing().email is string && existing().email.lower() == userEmailLower())) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['online', 'updatedAt', 'uid']) &&
-            (!('uid' in incoming()) || incoming().uid == request.auth.uid)
-          )
-        );
+      allow update: if isValidRiderId(riderId) && (
+        (isOperator() &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+          (!('email' in existing()) || incoming().email == existing().email) &&
+          (!('updatedAt' in incoming()) || incoming().updatedAt == request.time)) ||
+        (isSignedIn() &&
+          isRiderActiveData(existing()) &&
+          (
+            riderId == request.auth.uid ||
+            (userEmailLower() != '' && riderId.lower() == userEmailLower()) ||
+            ('email' in existing() && existing().email is string && userEmailLower() != '' && existing().email.lower() == userEmailLower())
+          ) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['online', 'updatedAt', 'uid']) &&
+          (!('online' in incoming()) || incoming().online is bool) &&
+          (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) &&
+          (!('uid' in incoming()) || incoming().uid == null || incoming().uid == request.auth.uid))
+      );
 
       allow delete: if isValidRiderId(riderId) && isOperator();
     }
@@ -205,20 +270,26 @@ service cloud.firestore {
       allow get: if isValidId(orderId) && (
         isOperator() ||
         isOrderCustomer(existing()) ||
-        (isApprovedRider() && (
+        (isSignedIn() && (
           ('status' in existing() && existing().status == 'Packed') ||
-          ('riderId' in existing() && isRiderIdMatch(existing().riderId))
+          isOrderAssignedToRider(existing())
         ))
       );
 
-      allow list: if isOperator() ||
-        isOrderCustomer(existing()) ||
-        (isApprovedRider() && (
-          existing().status == 'Packed' ||
-          existing().riderId == request.auth.uid ||
-          existing().riderId == userEmailLower() ||
-          ('email' in request.auth.token && request.auth.token.email != null && existing().riderId == request.auth.token.email)
-        ));
+      allow list: if isSignedIn() && (
+        existing().status == 'Packed' ||
+        existing().riderId == request.auth.uid ||
+        ('email' in request.auth.token && existing().riderId == request.auth.token.email) ||
+        ('riderEmail' in existing() && 'email' in request.auth.token && existing().riderEmail == request.auth.token.email) ||
+        ('userId' in existing() && existing().userId == request.auth.uid) ||
+        ('customerId' in existing() && existing().customerId == request.auth.uid) ||
+        ('uid' in existing() && existing().uid == request.auth.uid) ||
+        ('customerEmail' in existing() && 'email' in request.auth.token && existing().customerEmail == request.auth.token.email) ||
+        ('email' in request.auth.token && isVerifiedUser() && request.auth.token.email == 'shashankgs364@gmail.com') ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['operator', 'admin', 'owner'])
+      );
 
       allow create: if isValidId(orderId) && (
         isOperator() ||
@@ -229,8 +300,9 @@ service cloud.firestore {
 
       allow update: if isValidId(orderId) && (
         isOperator() ||
-        (isApprovedRider() && isValidRiderOrderFields(incoming()) && (
+        (isSignedIn() && isValidRiderOrderFields(incoming()) && (
           isRiderAcceptOrder() ||
+          isRiderSetFallbackOtp() ||
           isRiderStartDelivery() ||
           isRiderCompleteDelivery()
         )) ||

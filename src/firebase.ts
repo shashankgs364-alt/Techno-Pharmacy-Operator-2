@@ -83,6 +83,30 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export function extractFirebaseCode(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && code.trim()) {
+      return code.trim();
+    }
+  }
+  return '';
+}
+
+export function formatFirebaseCodeAndMessage(
+  error: unknown,
+  fallback = 'Something went wrong.'
+): string {
+  if (!error) return fallback;
+  const code = extractFirebaseCode(error);
+  const message =
+    error instanceof Error ? error.message : String(error) || fallback;
+  if (code && !message.includes(code)) {
+    return `${code}: ${message}`;
+  }
+  return message || fallback;
+}
+
 export function getReadableErrorMessage(error: unknown, fallback = 'Something went wrong.'): string {
   if (!error) return fallback;
   const raw = error instanceof Error ? error.message : String(error);

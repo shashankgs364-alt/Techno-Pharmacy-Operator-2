@@ -18,26 +18,36 @@ import {
   getOrderFullAddress,
   getOrderItems,
   getOrderNotes,
+  getOrderOtpInfo,
   getOrderPaymentMethod,
   getOrderTotal,
   isCashOnDelivery,
   type OrderRecord,
 } from '../types';
+import type { EnsureOtpResult, MarkDeliveredOptions } from '../hooks/useOrders';
 
 interface MyDeliveriesScreenProps {
   orders: OrderRecord[];
   loading: boolean;
   error: string | null;
+  fallbackOtps: Record<string, string>;
   onRetry: () => void;
+  onEnsureOrderOtp: (order: OrderRecord) => Promise<EnsureOtpResult>;
   onMarkOutForDelivery: (order: OrderRecord) => Promise<void>;
-  onMarkDelivered: (order: OrderRecord, cashCollectedAmount?: number) => Promise<void>;
+  onMarkDelivered: (
+    order: OrderRecord,
+    cashCollectedAmount?: number,
+    options?: MarkDeliveredOptions
+  ) => Promise<void>;
 }
 
 export const MyDeliveriesScreen: React.FC<MyDeliveriesScreenProps> = ({
   orders,
   loading,
   error,
+  fallbackOtps,
   onRetry,
+  onEnsureOrderOtp,
   onMarkOutForDelivery,
   onMarkDelivered,
 }) => {
@@ -45,6 +55,12 @@ export const MyDeliveriesScreen: React.FC<MyDeliveriesScreenProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmOrder, setConfirmOrder] = useState<OrderRecord | null>(null);
   const [cashInput, setCashInput] = useState<string>('');
+  const [otpInput, setOtpInput] = useState<string>('');
+  const [expectedOtp, setExpectedOtp] = useState<string>('');
+  const [otpChecking, setOtpChecking] = useState<boolean>(false);
+  const [otpIsFallback, setOtpIsFallback] = useState<boolean>(false);
+  const [otpSaveError, setOtpSaveError] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   const handleOutForDelivery = async (order: OrderRecord) => {
     setActionError(null);
@@ -62,9 +78,41 @@ export const MyDeliveriesScreen: React.FC<MyDeliveriesScreenProps> = ({
 
   const openDeliverConfirmation = (order: OrderRecord) => {
     setActionError(null);
+    setModalError(null);
+    setOtpSaveError(null);
     const total = getOrderTotal(order);
     setCashInput(String(total));
+    setOtpInput('');
     setConfirmOrder(order);
+
+    const existingOtp = getOrderOtpInfo(order);
+    if (existingOtp.value) {
+      setExpectedOtp(existingOtp.value);
+      setOtpIsFallback(Boolean(fallbackOtps[order.id]));
+      setOtpChecking(false);
+      return;
+    }
+
+    setExpectedOtp('');
+    setOtpIsFallback(false);
+    setOtpChecking(true);
+
+    onEnsureOrderOtp(order)
+      .then((res) => {
+        setExpectedOtp(res.otp);
+        setOtpIsFallback(res.isFallback);
+        if (res.saveError) {
+          setOtpSaveError(res.saveError);
+        }
+      })
+      .catch((err) => {
+        setModalError(
+          err instanceof Error ? err.message : 'Failed to load order OTP.'
+        );
+      })
+      .finally(() => {
+        setOtpChecking(false);
+      });
   };
 
   const handleConfirmDelivered = async (e: React.FormEvent) => {
@@ -77,21 +125,41 @@ export const MyDeliveriesScreen: React.FC<MyDeliveriesScreenProps> = ({
     if (cod) {
       const parsed = Number(cashInput);
       if (!Number.isFinite(parsed) || parsed < 0) {
-        setActionError('Enter a valid cash amount collected in rupees.');
+        setModalError('Enter a valid cash amount collected in rupees.');
         return;
       }
       cashAmount = parsed;
     }
 
+    const trimmedOtp = otpInput.trim();
+    const resolvedOtp = expectedOtp || getOrderOtpInfo(confirmOrder).value;
+
+    if (!trimmedOtp) {
+      setModalError('Enter the delivery OTP to complete this order.');
+      return;
+    }
+
+    if (resolvedOtp && trimmedOtp.toLowerCase() !== resolvedOtp.toLowerCase()) {
+      setModalError(
+        'Incorrect OTP. Please confirm the delivery OTP with the customer.'
+      );
+      return;
+    }
+
     setActionError(null);
+    setModalError(null);
     setBusyId(confirmOrder.id);
     try {
-      await onMarkDelivered(confirmOrder, cashAmount);
+      await onMarkDelivered(confirmOrder, cashAmount, {
+        otpInput: trimmedOtp,
+        expectedOtp: resolvedOtp,
+      });
       setConfirmOrder(null);
     } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : 'Failed to complete delivery.'
-      );
+      const msg =
+        err instanceof Error ? err.message : 'Failed to complete delivery.';
+      setModalError(msg);
+      setActionError(msg);
     } finally {
       setBusyId(null);
     }
@@ -408,6 +476,16 @@ export const MyDeliveriesScreen: React.FC<MyDeliveriesScreenProps> = ({
             </div>
 
             <form onSubmit={handleConfirmDelivered} className="space-y-4">
+              {modalError && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-red-50 border border-red-200 p-3 flex items-start gap-2.5 text-xs text-red-900 break-words"
+                >
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <span>{modalError}</span>
+                </div>
+              )}
+
               {isCashOnDelivery(confirmOrder) ? (
                 <div>
                   <label
@@ -437,6 +515,54 @@ export const MyDeliveriesScreen: React.FC<MyDeliveriesScreenProps> = ({
                 </p>
               )}
 
+              <div>
+                <label
+                  htmlFor="delivery-otp-input"
+                  className="block text-sm font-medium text-slate-700 mb-1.5"
+                >
+                  Delivery OTP
+                </label>
+                <input
+                  id="delivery-otp-input"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={12}
+                  value={otpInput}
+                  onChange={(e) => {
+                    setOtpInput(e.target.value);
+                    if (modalError) setModalError(null);
+                  }}
+                  placeholder={otpChecking ? 'Checking order OTP...' : 'Enter OTP from customer'}
+                  disabled={otpChecking}
+                  className="w-full min-h-[50px] px-4 rounded-xl border border-slate-300 font-mono-num text-lg font-bold tracking-widest text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 disabled:bg-slate-50"
+                  required
+                />
+                {otpChecking ? (
+                  <p className="text-xs text-slate-500 mt-1.5">
+                    Reading OTP from the order...
+                  </p>
+                ) : otpIsFallback && expectedOtp ? (
+                  <div className="mt-2 rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
+                    <p>
+                      Order had no OTP. Fallback OTP:{' '}
+                      <span className="font-mono-num font-bold tracking-wider">
+                        {expectedOtp}
+                      </span>
+                    </p>
+                    {otpSaveError && (
+                      <p className="mt-1 text-red-700 font-mono break-words">
+                        Could not save fallback OTP: {otpSaveError}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500 mt-1.5">
+                    Ask the customer for the delivery OTP.
+                  </p>
+                )}
+              </div>
+
               <div className="grid grid-cols-2 gap-3 pt-1">
                 <button
                   type="button"
@@ -447,7 +573,7 @@ export const MyDeliveriesScreen: React.FC<MyDeliveriesScreenProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={busyId === confirmOrder.id}
+                  disabled={busyId === confirmOrder.id || otpChecking}
                   className="min-h-[48px] px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
                 >
                   {busyId === confirmOrder.id ? (

@@ -48,8 +48,10 @@ export default function App() {
     myOrdersLoading,
     availableError,
     myOrdersError,
+    fallbackOtps,
     retryOrders,
     acceptOrder,
+    ensureOrderOtp,
     markOutForDelivery,
     markDelivered,
   } = useOrders(user, isApproved, riderProfile);
@@ -84,6 +86,7 @@ export default function App() {
     return (
       <RestrictedScreen
         user={user}
+        riderProfile={riderProfile}
         error={riderError || connectionError}
         onRefresh={refreshAccess}
         onSignOut={logout}
@@ -187,7 +190,9 @@ export default function App() {
             orders={activeDeliveries}
             loading={myOrdersLoading}
             error={myOrdersError}
+            fallbackOtps={fallbackOtps}
             onRetry={retryOrders}
+            onEnsureOrderOtp={ensureOrderOtp}
             onMarkOutForDelivery={markOutForDelivery}
             onMarkDelivered={markDelivered}
           />

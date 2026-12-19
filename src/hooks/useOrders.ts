@@ -3,6 +3,7 @@ import type { User } from 'firebase/auth';
 import {
   collection,
   doc,
+  getDoc,
   limit,
   onSnapshot,
   query,
@@ -14,16 +15,32 @@ import {
 import {
   buildFirestoreErrorInfo,
   db,
+  extractFirebaseCode,
+  formatFirebaseCodeAndMessage,
   getReadableErrorMessage,
   OperationType,
 } from '../firebase';
 import {
+  extractOtpFromData,
+  getOrderOtpInfo,
   getOrderTotal,
   isToday,
   toDateValue,
   type OrderRecord,
   type RiderProfile,
 } from '../types';
+
+export interface EnsureOtpResult {
+  otp: string;
+  fieldName: string;
+  isFallback: boolean;
+  saveError?: string | null;
+}
+
+export interface MarkDeliveredOptions {
+  otpInput: string;
+  expectedOtp?: string;
+}
 
 export interface OrdersState {
   availableOrders: OrderRecord[];
@@ -35,10 +52,25 @@ export interface OrdersState {
   myOrdersLoading: boolean;
   availableError: string | null;
   myOrdersError: string | null;
+  fallbackOtps: Record<string, string>;
   retryOrders: () => void;
   acceptOrder: (order: OrderRecord) => Promise<void>;
+  ensureOrderOtp: (order: OrderRecord) => Promise<EnsureOtpResult>;
   markOutForDelivery: (order: OrderRecord) => Promise<void>;
-  markDelivered: (order: OrderRecord, cashCollectedAmount?: number) => Promise<void>;
+  markDelivered: (
+    order: OrderRecord,
+    cashCollectedAmount?: number,
+    options?: MarkDeliveredOptions
+  ) => Promise<void>;
+}
+
+function generateFallbackOtp(): string {
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    const buffer = new Uint32Array(1);
+    window.crypto.getRandomValues(buffer);
+    return String(1000 + (buffer[0] % 9000));
+  }
+  return String(1000 + Math.floor(Math.random() * 9000));
 }
 
 function mapOrderSnapshot(
@@ -65,14 +97,14 @@ export function useOrders(
   const [myOrdersLoading, setMyOrdersLoading] = useState(true);
   const [availableError, setAvailableError] = useState<string | null>(null);
   const [myOrdersError, setMyOrdersError] = useState<string | null>(null);
+  const [fallbackOtps, setFallbackOtps] = useState<Record<string, string>>({});
   const [retryNonce, setRetryNonce] = useState(0);
 
   const uid = user?.uid ?? null;
   const rawEmail = user?.email?.trim() ?? '';
   const emailLower = rawEmail.toLowerCase();
   const riderProfileEmail = riderProfile?.email?.trim().toLowerCase() ?? '';
-  const primaryRiderEmail = riderProfileEmail || emailLower;
-  const riderPhone = riderProfile?.phone?.trim() ?? '';
+  const primaryRiderEmail = rawEmail || riderProfileEmail || emailLower;
 
   const retryOrders = useCallback(() => {
     setRetryNonce((n) => n + 1);
@@ -138,7 +170,7 @@ export function useOrders(
         (err) => {
           settled = true;
           window.clearTimeout(timeoutId);
-          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'orders');
+          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'orders (available)');
           console.error('Firestore Error: ', JSON.stringify(info));
           setAvailableError(
             getReadableErrorMessage(err, 'Failed to load available orders.')
@@ -214,7 +246,7 @@ export function useOrders(
         (err) => {
           settled = true;
           window.clearTimeout(timeoutId);
-          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'orders');
+          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'orders (assigned)');
           console.error('Firestore Error: ', JSON.stringify(info));
           setMyOrdersError(
             getReadableErrorMessage(err, 'Failed to load your assigned deliveries.')
@@ -278,22 +310,22 @@ export function useOrders(
     };
   }, [uid, isApproved, primaryRiderEmail, retryNonce]);
 
-  // Tertiary listener: orders assigned by riderPhone (if Operator app only set riderPhone)
+  // Tertiary listener: orders assigned by riderEmail field
   useEffect(() => {
-    if (!uid || !isApproved || !riderPhone) {
+    if (!uid || !isApproved || !primaryRiderEmail) {
       setMyOrdersByPhone({});
       return;
     }
 
     let unsubscribe: (() => void) | undefined;
     try {
-      const phoneQuery = query(
+      const riderEmailQuery = query(
         collection(db, 'orders'),
-        where('riderPhone', '==', riderPhone),
+        where('riderEmail', '==', primaryRiderEmail),
         limit(100)
       );
       unsubscribe = onSnapshot(
-        phoneQuery,
+        riderEmailQuery,
         (snapshot) => {
           const nextMap: Record<string, OrderRecord> = {};
           snapshot.forEach((docSnap) => {
@@ -317,7 +349,7 @@ export function useOrders(
     return () => {
       if (unsubscribe) unsubscribe();
     };
-  }, [uid, isApproved, riderPhone, retryNonce]);
+  }, [uid, isApproved, primaryRiderEmail, retryNonce]);
 
   const myOrders = useMemo(() => {
     const merged: Record<string, OrderRecord> = {
@@ -410,60 +442,263 @@ export function useOrders(
           });
         });
       } catch (err) {
+        const code = extractFirebaseCode(err);
+        const message = err instanceof Error ? err.message : String(err);
         const info = buildFirestoreErrorInfo(err, OperationType.UPDATE, orderPath);
-        console.error('Firestore Error: ', JSON.stringify(info));
+        console.error('Firestore Error: ', { code, message, info });
         throw new Error(
-          getReadableErrorMessage(err, 'Could not accept this delivery.')
+          formatFirebaseCodeAndMessage(err, 'Could not accept this delivery.')
         );
       }
     },
     [user, riderProfile]
   );
 
-  const markOutForDelivery = useCallback(async (order: OrderRecord) => {
-    const orderPath = `orders/${order.id}`;
-    const orderRef = doc(db, 'orders', order.id);
-    try {
-      await updateDoc(orderRef, {
-        status: 'Out for Delivery',
-      });
-    } catch (err) {
-      const info = buildFirestoreErrorInfo(err, OperationType.UPDATE, orderPath);
-      console.error('Firestore Error: ', JSON.stringify(info));
-      throw new Error(
-        getReadableErrorMessage(err, 'Could not update order to Out for Delivery.')
-      );
-    }
-  }, []);
+  const ensureOrderOtp = useCallback(
+    async (order: OrderRecord): Promise<EnsureOtpResult> => {
+      const existingFromSnapshot = getOrderOtpInfo(order);
+      if (existingFromSnapshot.value) {
+        return {
+          otp: existingFromSnapshot.value,
+          fieldName: existingFromSnapshot.fieldName || 'deliveryOtp',
+          isFallback: Boolean(fallbackOtps[order.id]),
+        };
+      }
 
-  const markDelivered = useCallback(
-    async (order: OrderRecord, cashCollectedAmount?: number) => {
       const orderPath = `orders/${order.id}`;
       const orderRef = doc(db, 'orders', order.id);
+
+      let latestData: Record<string, unknown> | undefined;
+      try {
+        const freshSnap = await getDoc(orderRef);
+        if (freshSnap.exists()) {
+          latestData = freshSnap.data() as Record<string, unknown>;
+          const existingFresh = extractOtpFromData(latestData);
+          if (existingFresh.value) {
+            return {
+              otp: existingFresh.value,
+              fieldName: existingFresh.fieldName || 'deliveryOtp',
+              isFallback: Boolean(fallbackOtps[order.id]),
+            };
+          }
+        }
+      } catch (err) {
+        const code = extractFirebaseCode(err);
+        const message = err instanceof Error ? err.message : String(err);
+        console.error('Firestore OTP read error:', { code, message, path: orderPath });
+      }
+
+      const fallbackOtp = fallbackOtps[order.id] || generateFallbackOtp();
+      setFallbackOtps((prev) =>
+        prev[order.id] === fallbackOtp ? prev : { ...prev, [order.id]: fallbackOtp }
+      );
+
+      try {
+        await updateDoc(orderRef, {
+          deliveryOtp: fallbackOtp,
+        });
+        return {
+          otp: fallbackOtp,
+          fieldName: 'deliveryOtp',
+          isFallback: true,
+        };
+      } catch (err) {
+        const code = extractFirebaseCode(err);
+        const message = err instanceof Error ? err.message : String(err);
+        console.error('Firestore fallback OTP write error:', {
+          code,
+          message,
+          path: orderPath,
+        });
+        return {
+          otp: fallbackOtp,
+          fieldName: 'deliveryOtp',
+          isFallback: true,
+          saveError: formatFirebaseCodeAndMessage(
+            err,
+            'Could not save fallback OTP to Firestore.'
+          ),
+        };
+      }
+    },
+    [fallbackOtps]
+  );
+
+  const markOutForDelivery = useCallback(
+    async (order: OrderRecord) => {
+      const orderPath = `orders/${order.id}`;
+      const orderRef = doc(db, 'orders', order.id);
+
+      let hasExistingOtp = Boolean(getOrderOtpInfo(order).value);
+      if (!hasExistingOtp) {
+        try {
+          const freshSnap = await getDoc(orderRef);
+          if (freshSnap.exists()) {
+            const freshOtp = extractOtpFromData(
+              freshSnap.data() as Record<string, unknown>
+            );
+            hasExistingOtp = Boolean(freshOtp.value);
+          }
+        } catch (readErr) {
+          const code = extractFirebaseCode(readErr);
+          const message =
+            readErr instanceof Error ? readErr.message : String(readErr);
+          console.error('Firestore OTP check before dispatch failed:', {
+            code,
+            message,
+            path: orderPath,
+          });
+        }
+      }
+
+      const payload: {
+        status: string;
+        deliveryOtp?: string;
+      } = {
+        status: 'Out for Delivery',
+      };
+
+      let generatedFallback: string | null = null;
+      if (!hasExistingOtp) {
+        generatedFallback = fallbackOtps[order.id] || generateFallbackOtp();
+        payload.deliveryOtp = generatedFallback;
+      }
+
+      try {
+        await updateDoc(orderRef, payload);
+        if (generatedFallback) {
+          setFallbackOtps((prev) => ({ ...prev, [order.id]: generatedFallback! }));
+        }
+      } catch (err) {
+        const code = extractFirebaseCode(err);
+        const message = err instanceof Error ? err.message : String(err);
+        console.error('Firestore Out for Delivery update failed:', {
+          code,
+          message,
+          path: orderPath,
+        });
+
+        // If rules rejected writing fallback deliveryOtp, retry status-only update and surface exact error if that also fails
+        if (generatedFallback && code === 'permission-denied') {
+          try {
+            await updateDoc(orderRef, { status: 'Out for Delivery' });
+            return;
+          } catch (retryErr) {
+            const retryCode = extractFirebaseCode(retryErr);
+            const retryMsg =
+              retryErr instanceof Error ? retryErr.message : String(retryErr);
+            console.error('Firestore status-only update failed:', {
+              code: retryCode,
+              message: retryMsg,
+              path: orderPath,
+            });
+            throw new Error(
+              formatFirebaseCodeAndMessage(
+                retryErr,
+                'Could not update order to Out for Delivery.'
+              )
+            );
+          }
+        }
+
+        throw new Error(
+          formatFirebaseCodeAndMessage(
+            err,
+            'Could not update order to Out for Delivery.'
+          )
+        );
+      }
+    },
+    [fallbackOtps]
+  );
+
+  const markDelivered = useCallback(
+    async (
+      order: OrderRecord,
+      cashCollectedAmount?: number,
+      options?: MarkDeliveredOptions
+    ) => {
+      const orderPath = `orders/${order.id}`;
+      const orderRef = doc(db, 'orders', order.id);
+
+      const enteredOtp = options?.otpInput?.trim() ?? '';
+      let orderOtp = getOrderOtpInfo(order).value || options?.expectedOtp?.trim() || '';
+
+      if (!orderOtp) {
+        try {
+          const freshSnap = await getDoc(orderRef);
+          if (freshSnap.exists()) {
+            orderOtp = extractOtpFromData(
+              freshSnap.data() as Record<string, unknown>
+            ).value;
+          }
+        } catch (readErr) {
+          const code = extractFirebaseCode(readErr);
+          const message =
+            readErr instanceof Error ? readErr.message : String(readErr);
+          console.error('Firestore OTP fetch failed during delivery:', {
+            code,
+            message,
+            path: orderPath,
+          });
+        }
+      }
+
+      if (orderOtp) {
+        if (!enteredOtp) {
+          throw new Error('Enter the delivery OTP before marking as delivered.');
+        }
+        if (enteredOtp.toLowerCase() !== orderOtp.toLowerCase()) {
+          throw new Error(
+            'Incorrect OTP. Please confirm the delivery OTP with the customer.'
+          );
+        }
+      }
+
       const payload: {
         status: string;
         deliveredAt: ReturnType<typeof serverTimestamp>;
         cashCollected?: number;
+        otpVerified?: boolean;
+        otpVerifiedAt?: ReturnType<typeof serverTimestamp>;
+        deliveryOtp?: string;
       } = {
         status: 'Delivered',
         deliveredAt: serverTimestamp(),
       };
 
-      if (typeof cashCollectedAmount === 'number' && Number.isFinite(cashCollectedAmount)) {
+      if (orderOtp) {
+        payload.otpVerified = true;
+        payload.otpVerifiedAt = serverTimestamp();
+        if (!getOrderOtpInfo(order).value && fallbackOtps[order.id]) {
+          payload.deliveryOtp = fallbackOtps[order.id];
+        }
+      }
+
+      if (
+        typeof cashCollectedAmount === 'number' &&
+        Number.isFinite(cashCollectedAmount)
+      ) {
         payload.cashCollected = cashCollectedAmount;
       }
 
       try {
         await updateDoc(orderRef, payload);
       } catch (err) {
-        const info = buildFirestoreErrorInfo(err, OperationType.UPDATE, orderPath);
-        console.error('Firestore Error: ', JSON.stringify(info));
+        const code = extractFirebaseCode(err);
+        const message = err instanceof Error ? err.message : String(err);
+        console.error('Firestore Delivered update failed:', {
+          code,
+          message,
+          path: orderPath,
+          payloadKeys: Object.keys(payload),
+        });
         throw new Error(
-          getReadableErrorMessage(err, 'Could not mark order as Delivered.')
+          formatFirebaseCodeAndMessage(err, 'Could not mark order as Delivered.')
         );
       }
     },
-    []
+    [fallbackOtps]
   );
 
   return {
@@ -476,8 +711,10 @@ export function useOrders(
     myOrdersLoading,
     availableError,
     myOrdersError,
+    fallbackOtps,
     retryOrders,
     acceptOrder,
+    ensureOrderOtp,
     markOutForDelivery,
     markDelivered,
   };

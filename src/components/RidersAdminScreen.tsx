@@ -16,7 +16,7 @@ import {
   getReadableErrorMessage,
   OperationType,
 } from '../firebase';
-import type { RiderProfile } from '../types';
+import { isRiderRecordActive, type RiderProfile } from '../types';
 
 export const RidersAdminScreen: React.FC = () => {
   const [riders, setRiders] = useState<RiderProfile[]>([]);
@@ -42,14 +42,14 @@ export const RidersAdminScreen: React.FC = () => {
       (snapshot) => {
         const list: RiderProfile[] = [];
         snapshot.forEach((docSnap) => {
-          const data = docSnap.data();
+          const data = docSnap.data() as Record<string, unknown>;
           list.push({
             id: docSnap.id,
             email: String(data.email || docSnap.id).toLowerCase(),
             name: String(data.name || ''),
             phone: String(data.phone || ''),
             vehicleNumber: String(data.vehicleNumber || ''),
-            active: data.active === true,
+            active: isRiderRecordActive(data),
             online: data.online === true,
             uid: typeof data.uid === 'string' ? data.uid : null,
             createdAt: data.createdAt,

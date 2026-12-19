@@ -4,19 +4,18 @@ import {
   collection,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
   where,
 } from 'firebase/firestore';
+import { auth, db } from '../firebase';
 import {
-  auth,
-  buildFirestoreErrorInfo,
-  db,
-  getReadableErrorMessage,
-  OperationType,
-} from '../firebase';
-import { OWNER_EMAIL, type RiderProfile } from '../types';
+  isRiderRecordActive,
+  OWNER_EMAIL,
+  type RiderProfile,
+} from '../types';
 
 export interface AuthRiderState {
   authReady: boolean;
@@ -38,16 +37,61 @@ function mapRiderDoc(
 ): RiderProfile {
   return {
     id,
-    email: String(data.email || fallbackEmail).toLowerCase(),
+    email: String(data.email || fallbackEmail).trim().toLowerCase(),
     name: String(data.name || fallbackName || 'Rider'),
     phone: String(data.phone || ''),
     vehicleNumber: String(data.vehicleNumber || ''),
-    active: data.active === true,
+    active: isRiderRecordActive(data),
     online: data.online === true,
     uid: typeof data.uid === 'string' ? data.uid : null,
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
   };
+}
+
+function formatExactFirebaseError(err: unknown): string {
+  if (!err) return 'Unknown Firestore error.';
+  if (err instanceof Error) {
+    const code =
+      'code' in err && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code
+        : '';
+    if (code && !err.message.includes(code)) {
+      return `${code}: ${err.message}`;
+    }
+    return err.message;
+  }
+  return String(err);
+}
+
+function doesRiderDocMatchUser(
+  docId: string,
+  data: Record<string, unknown>,
+  userEmailLower: string,
+  uid: string,
+  rawPhone: string
+): boolean {
+  const normalizedDocId = docId.trim().toLowerCase();
+  const docEmailLower =
+    typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
+  const docUid = typeof data.uid === 'string' ? data.uid.trim() : '';
+  const docPhone = typeof data.phone === 'string' ? data.phone.trim() : '';
+
+  if (userEmailLower) {
+    if (normalizedDocId === userEmailLower) return true;
+    if (docEmailLower === userEmailLower) return true;
+  }
+
+  if (uid) {
+    if (docId.trim() === uid) return true;
+    if (docUid === uid) return true;
+  }
+
+  if (rawPhone && docPhone === rawPhone) {
+    return true;
+  }
+
+  return false;
 }
 
 export function useAuthAndRider(): AuthRiderState {
@@ -73,6 +117,7 @@ export function useAuthAndRider(): AuthRiderState {
 
   const rawEmail = user?.email?.trim() ?? '';
   const userEmailLower = rawEmail.toLowerCase();
+  const uid = user?.uid ?? '';
   const rawPhone = user?.phoneNumber?.trim() ?? '';
   const emailVerified = Boolean(user?.emailVerified);
   const isOwner = Boolean(user && emailVerified && userEmailLower === OWNER_EMAIL);
@@ -80,7 +125,7 @@ export function useAuthAndRider(): AuthRiderState {
   useEffect(() => {
     if (!authReady || !user) return;
 
-    if ((!userEmailLower || !emailVerified) && !rawPhone) {
+    if (!userEmailLower && !uid && !rawPhone) {
       setRiderProfile(null);
       setRiderLoading(false);
       setRiderError(null);
@@ -92,7 +137,7 @@ export function useAuthAndRider(): AuthRiderState {
 
     let cancelled = false;
     let resolved = false;
-    const unsubs: Array<() => void> = [];
+    let docUnsub: (() => void) | undefined;
 
     const timeoutId = window.setTimeout(() => {
       if (!resolved && !cancelled) {
@@ -100,13 +145,16 @@ export function useAuthAndRider(): AuthRiderState {
         setRiderLoading(false);
         if (!isOwner) {
           setRiderError(
-            'Timed out verifying your rider profile. Check your connection and tap Refresh access.'
+            'Timed out verifying your rider profile in Firestore. Tap Refresh access to retry.'
           );
         }
       }
     }, 10000);
 
-    const finishWithProfile = (profile: RiderProfile | null, errMessage: string | null = null) => {
+    const finishWithProfile = (
+      profile: RiderProfile | null,
+      errMessage: string | null = null
+    ) => {
       if (cancelled) return;
       resolved = true;
       window.clearTimeout(timeoutId);
@@ -115,150 +163,113 @@ export function useAuthAndRider(): AuthRiderState {
       setRiderError(errMessage);
     };
 
-    const handleFoundSnapshot = (
-      docs: Array<{ id: string; data: () => Record<string, unknown> }>
-    ): boolean => {
-      if (docs.length === 0) return false;
-      const docSnap = docs[0];
-      const profile = mapRiderDoc(
-        docSnap.id,
-        docSnap.data(),
+    const subscribeMatchedDoc = (docId: string, initialData: Record<string, unknown>) => {
+      const initialProfile = mapRiderDoc(
+        docId,
+        initialData,
         userEmailLower,
         user.displayName || 'Rider'
       );
-      finishWithProfile(profile, null);
-      return true;
-    };
+      finishWithProfile(initialProfile, null);
 
-    const startPhoneListFallback = () => {
-      if (cancelled || !rawPhone) {
-        finishWithProfile(null, null);
-        return;
-      }
-      try {
-        const phoneQuery = query(
-          collection(db, 'riders'),
-          where('phone', '==', rawPhone),
-          limit(1)
-        );
-        const unsubPhone = onSnapshot(
-          phoneQuery,
-          (snap) => {
-            if (handleFoundSnapshot(snap.docs)) return;
-            finishWithProfile(null, null);
-          },
-          (err) => {
-            const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'riders');
-            console.warn('Rider phone list check:', JSON.stringify(info));
-            finishWithProfile(null, null);
-          }
-        );
-        unsubs.push(unsubPhone);
-      } catch (err) {
-        const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'riders');
-        console.warn('Rider phone list check:', JSON.stringify(info));
-        finishWithProfile(null, null);
-      }
-    };
-
-    const startEmailListFallback = () => {
-      if (cancelled || !rawEmail || !emailVerified) {
-        startPhoneListFallback();
-        return;
-      }
-      try {
-        const emailQuery = query(
-          collection(db, 'riders'),
-          where('email', '==', rawEmail),
-          limit(1)
-        );
-        const unsubEmail = onSnapshot(
-          emailQuery,
-          (snap) => {
-            if (handleFoundSnapshot(snap.docs)) return;
-            startPhoneListFallback();
-          },
-          (err) => {
-            const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'riders');
-            console.warn('Rider list check:', JSON.stringify(info));
-            startPhoneListFallback();
-          }
-        );
-        unsubs.push(unsubEmail);
-      } catch (err) {
-        const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'riders');
-        console.warn('Rider list check:', JSON.stringify(info));
-        startPhoneListFallback();
-      }
-    };
-
-    const startLookup = async () => {
-      if (userEmailLower && emailVerified) {
-        try {
-          const directRef = doc(db, 'riders', userEmailLower);
-          const directSnap = await getDoc(directRef);
+      docUnsub = onSnapshot(
+        doc(db, 'riders', docId),
+        (snap) => {
           if (cancelled) return;
-          if (directSnap.exists()) {
-            const unsubDirect = onSnapshot(
-              directRef,
-              (snap) => {
-                if (!snap.exists()) {
-                  finishWithProfile(null, null);
-                  return;
-                }
-                const profile = mapRiderDoc(
-                  snap.id,
-                  snap.data() as Record<string, unknown>,
-                  userEmailLower,
-                  user.displayName || 'Rider'
-                );
-                finishWithProfile(profile, null);
-              },
-              (err) => {
-                const info = buildFirestoreErrorInfo(
-                  err,
-                  OperationType.GET,
-                  `riders/${userEmailLower}`
-                );
-                console.warn('Rider doc listener:', JSON.stringify(info));
-                finishWithProfile(
-                  null,
-                  isOwner
-                    ? null
-                    : getReadableErrorMessage(
-                        err,
-                        'Could not verify rider status with the store database.'
-                      )
-                );
-              }
-            );
-            unsubs.push(unsubDirect);
+          if (!snap.exists()) {
+            finishWithProfile(null, null);
+            return;
+          }
+          finishWithProfile(
+            mapRiderDoc(
+              snap.id,
+              snap.data() as Record<string, unknown>,
+              userEmailLower,
+              user.displayName || 'Rider'
+            ),
+            null
+          );
+        },
+        (err) => {
+          console.warn('Rider doc listener warning:', err);
+        }
+      );
+    };
+
+    const lookupRider = async () => {
+      let lastError: unknown = null;
+
+      // 1. Direct document lookups (email lowercase, raw email, UID)
+      const candidateIds = Array.from(
+        new Set([userEmailLower, rawEmail, uid].filter((val) => val.length > 0))
+      );
+      for (const candidateId of candidateIds) {
+        try {
+          const snap = await getDoc(doc(db, 'riders', candidateId));
+          if (cancelled) return;
+          if (snap.exists()) {
+            subscribeMatchedDoc(snap.id, snap.data() as Record<string, unknown>);
             return;
           }
         } catch (err) {
-          const info = buildFirestoreErrorInfo(
-            err,
-            OperationType.GET,
-            `riders/${userEmailLower}`
-          );
-          console.warn('Rider direct lookup:', JSON.stringify(info));
+          lastError = err;
         }
-
-        startEmailListFallback();
-        return;
       }
 
-      startPhoneListFallback();
+      // 2. Targeted email query (works even if collection-wide scan is restricted)
+      if (rawEmail) {
+        try {
+          const emailSnap = await getDocs(
+            query(collection(db, 'riders'), where('email', '==', rawEmail), limit(1))
+          );
+          if (cancelled) return;
+          if (!emailSnap.empty) {
+            const matched = emailSnap.docs[0];
+            subscribeMatchedDoc(matched.id, matched.data() as Record<string, unknown>);
+            return;
+          }
+        } catch (err) {
+          lastError = err;
+        }
+      }
+
+      // 3. Collection scan for case-insensitive email match on auto-generated IDs
+      try {
+        const allSnap = await getDocs(query(collection(db, 'riders'), limit(500)));
+        if (cancelled) return;
+
+        const matchedDoc = allSnap.docs.find((docSnap) =>
+          doesRiderDocMatchUser(
+            docSnap.id,
+            docSnap.data() as Record<string, unknown>,
+            userEmailLower,
+            uid,
+            rawPhone
+          )
+        );
+
+        if (matchedDoc) {
+          subscribeMatchedDoc(matchedDoc.id, matchedDoc.data() as Record<string, unknown>);
+          return;
+        }
+
+        // Collection read succeeded and no matching rider document exists
+        finishWithProfile(null, null);
+      } catch (err) {
+        lastError = err;
+        console.warn('Firestore riders lookup error:', lastError);
+        finishWithProfile(null, isOwner ? null : formatExactFirebaseError(lastError));
+      }
     };
 
-    void startLookup();
+    void lookupRider();
 
     return () => {
       cancelled = true;
       window.clearTimeout(timeoutId);
-      unsubs.forEach((unsub) => unsub());
+      if (docUnsub) docUnsub();
     };
-  }, [authReady, user, rawEmail, userEmailLower, rawPhone, emailVerified, isOwner, refreshNonce]);
+  }, [authReady, user, rawEmail, userEmailLower, uid, rawPhone, isOwner, refreshNonce]);
 
   const refreshAccess = useCallback(async () => {
     if (auth.currentUser) {
@@ -278,8 +289,7 @@ export function useAuthAndRider(): AuthRiderState {
 
   const isApproved = Boolean(
     user &&
-      (isOwner ||
-        (emailVerified && riderProfile !== null && riderProfile.active === true))
+      (isOwner || (riderProfile !== null && riderProfile.active === true))
   );
 
   return {
